@@ -1,0 +1,96 @@
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index 0699e7e..32384dc 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -18,15 +18,21 @@ struct run {
+   struct run *next;
+ };
+ 
++// One free list and one lock per CPU.  A CPU normally allocates
++// from and frees to its own list, so different CPUs do not contend
++// on the same lock.
+ struct {
+   struct spinlock lock;
+   struct run *freelist;
+-} kmem;
++} kmem[NCPU];
+ 
+ void
+ kinit()
+ {
+-  initlock(&kmem.lock, "kmem");
++  // Give every CPU its own lock.  All names start with "kmem"
++  // so that kalloctest sums their test-and-set counters.
++  for(int i = 0; i < NCPU; i++)
++    initlock(&kmem[i].lock, "kmem");
+   freerange(end, (void*)PHYSTOP);
+ }
+ 
+@@ -56,10 +62,18 @@ kfree(void *pa)
+ 
+   r = (struct run*)pa;
+ 
+-  acquire(&kmem.lock);
+-  r->next = kmem.freelist;
+-  kmem.freelist = r;
+-  release(&kmem.lock);
++  // Find out which CPU we are running on.  Interrupts must be off,
++  // otherwise this process could be rescheduled onto another CPU
++  // between cpuid() and the use of id below.
++  push_off();
++  int id = cpuid();
++
++  acquire(&kmem[id].lock);
++  r->next = kmem[id].freelist;
++  kmem[id].freelist = r;
++  release(&kmem[id].lock);
++
++  pop_off();
+ }
+ 
+ // Allocate one 4096-byte page of physical memory.
+@@ -70,11 +84,40 @@ kalloc(void)
+ {
+   struct run *r;
+ 
+-  acquire(&kmem.lock);
+-  r = kmem.freelist;
++  // Use the current CPU's free list.  Keep interrupts off until
++  // we have finished using id, so that this CPU cannot be
++  // rescheduled onto a different core in the middle.
++  push_off();
++  int id = cpuid();
++
++  acquire(&kmem[id].lock);
++  r = kmem[id].freelist;
+   if(r)
+-    kmem.freelist = r->next;
+-  release(&kmem.lock);
++    kmem[id].freelist = r->next;
++  release(&kmem[id].lock);
++
++  // Our list is empty: steal one page from another CPU.  We hold
++  // no lock while acquiring the victim's lock, so two CPUs can
++  // never deadlock waiting for each other.  Stealing just one page
++  // keeps the victim's lock held for only a few instructions, so
++  // it causes almost no spinning on the victim's CPU.
++  if(r == 0){
++    for(int i = 0; i < NCPU; i++){
++      if(i == id)
++        continue;
++
++      acquire(&kmem[i].lock);
++      r = kmem[i].freelist;
++      if(r)
++        kmem[i].freelist = r->next;
++      release(&kmem[i].lock);
++
++      if(r)
++        break;
++    }
++  }
++
++  pop_off();
+ 
+   if(r)
+     memset((char*)r, 5, PGSIZE); // fill with junk

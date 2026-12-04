@@ -1,0 +1,500 @@
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..110879a 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -58,8 +58,24 @@ void            ireclaim(int);
+ // kalloc.c
+ void*           kalloc(void);
+ void            kfree(void *);
++void            kref_inc(void *);
++void            kref_dec(void *);
+ void            kinit(void);
+ 
++// kalloc.c: COW 运行时统计（Ctrl-P 触发 procdump() 时打印）
++struct cowinfo {
++  uint64 pages_shared;      // uvmcopy 建立的共享映射数
++  uint64 pages_cow_marked;  // 被标记为 COW 的可写页数
++  uint64 cow_write_faults;  // COW 写缺页次数
++  uint64 pages_copied;      // 写缺页真正复制的页数
++  uint64 copyout_priv;      // copyout 触发的私有化次数
++  uint64 shared_frees;      // 释放后仍被其他页表共享的页数
++  uint64 lazy_allocs;       // lazy 按需分配的页数
++  uint64 alloc_fail;        // 缺页处理中 kalloc 失败次数
++};
++extern struct cowinfo cowinfo;
++void            cowstats_print(void);
++
+ // log.c
+ void            initlog(int, struct superblock*);
+ void            log_write(struct buf*);
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index 0699e7e..9a64b87 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -21,8 +21,20 @@ struct run {
+ struct {
+   struct spinlock lock;
+   struct run *freelist;
++  int refcount[(PHYSTOP - KERNBASE) / PGSIZE];
+ } kmem;
+ 
++// COW 运行时统计。只有 COW 事件路径多一条原子加，非 COW 路径零开销；
++// 由 procdump() 在按下 Ctrl-P 时调用 cowstats_print() 打印。
++struct cowinfo cowinfo;
++
++// 返回物理页 pa 对应的引用计数下标
++static int
++refindex(uint64 pa)
++{
++  return (int)((pa - KERNBASE) / PGSIZE);
++}
++
+ void
+ kinit()
+ {
+@@ -35,8 +47,13 @@ freerange(void *pa_start, void *pa_end)
+ {
+   char *p;
+   p = (char*)PGROUNDUP((uint64)pa_start);
+-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
++  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
++    // 初始化时先把每页记成"1 个引用"，再交给 kfree 释放。
++    // 这样 kfree 里的引用计数下溢检查在启动阶段同样成立，
++    // 不需要为初始化路径开特例。
++    kmem.refcount[refindex((uint64)p)] = 1;
+     kfree(p);
++  }
+ }
+ 
+ // Free the page of physical memory pointed at by pa,
+@@ -47,16 +64,37 @@ void
+ kfree(void *pa)
+ {
+   struct run *r;
++  int ref;
+ 
+   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+     panic("kfree");
+ 
+-  // Fill with junk to catch dangling refs.
+-  memset(pa, 1, PGSIZE);
++  // 引用计数判断、递减在同一个临界区完成；ref > 0 的共享页只减计数后直接返回。
++  // 只有 ref == 0 时才需要第二次加锁把页挂回 freelist；memset 放在锁外，
++  // 避免 4KB 清零长时间占用全局分配器锁（与基线一致）。
++  // 与基线的关键区别：ref == 0 不再被静默放过，而是 panic，暴露
++  // double-free / 释放未分配页；同时把基线的两次计数读取合并成一次。
++  acquire(&kmem.lock);
++  ref = kmem.refcount[refindex((uint64)pa)];
++  if(ref <= 0)
++    panic("kfree: refcount underflow");   // double-free / 释放未分配页
++  ref--;
++  kmem.refcount[refindex((uint64)pa)] = ref;
+ 
+-  r = (struct run*)pa;
++  if(ref > 0){
++    // 还有别的页表在共享，只减计数，页继续有效。
++    __sync_fetch_and_add(&cowinfo.shared_frees, 1);
++    release(&kmem.lock);
++    return;
++  }
++  release(&kmem.lock);
+ 
++  // ref == 0：已无合法映射，且页还没挂回 freelist（kalloc 看不到它）。
++  // 这段时间若有人 kref_inc，说明是 use-after-free，会触发上面的 panic。
++  // memset 必须在挂回 freelist 之前完成，否则会覆盖 run->next。
++  memset(pa, 1, PGSIZE);
+   acquire(&kmem.lock);
++  r = (struct run*)pa;
+   r->next = kmem.freelist;
+   kmem.freelist = r;
+   release(&kmem.lock);
+@@ -72,11 +110,67 @@ kalloc(void)
+ 
+   acquire(&kmem.lock);
+   r = kmem.freelist;
+-  if(r)
++  if(r){
+     kmem.freelist = r->next;
++    kmem.refcount[refindex((uint64)r)] = 1;
++  }
+   release(&kmem.lock);
+ 
+   if(r)
+     memset((char*)r, 5, PGSIZE); // fill with junk
+   return (void*)r;
+ }
++
++// 增加引用计数：一页被新的 PTE 共享时调用
++void
++kref_inc(void *pa)
++{
++  int *ref;
++
++  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
++    panic("kref_inc");
++
++  acquire(&kmem.lock);
++  ref = &kmem.refcount[refindex((uint64)pa)];
++  // ref == 0 说明这一页已经被回收，还有人想共享它：典型的 use-after-free
++  if(*ref <= 0)
++    panic("kref_inc: page not allocated");
++  if(*ref == 0x7fffffff)
++    panic("kref_inc: refcount overflow");
++  (*ref)++;
++  release(&kmem.lock);
++}
++
++// 减少引用计数：语义上等价于 kfree（归零才回收）
++void
++kref_dec(void *pa)
++{
++  kfree(pa);
++}
++
++// 打印 COW 运行时统计。由 procdump() 在 Ctrl-P 时调用，
++// 不改变 cowtest / usertests 的正常输出。
++void
++cowstats_print(void)
++{
++  uint64 shared_now = 0;
++
++  acquire(&kmem.lock);
++  for(int i = 0; i < (int)NELEM(kmem.refcount); i++){
++    if(kmem.refcount[i] > 1)
++      shared_now++;
++  }
++  release(&kmem.lock);
++
++  printf("\n=== COW statistics ===\n");
++  printf("  shared pages at fork        : %d\n", (int)cowinfo.pages_shared);
++  printf("  writable pages marked COW   : %d\n", (int)cowinfo.pages_cow_marked);
++  printf("  COW write faults            : %d\n", (int)cowinfo.cow_write_faults);
++  printf("  pages copied on fault       : %d\n", (int)cowinfo.pages_copied);
++  printf("  copyout privatizations      : %d\n", (int)cowinfo.copyout_priv);
++  printf("  pages currently shared      : %d\n", (int)shared_now);
++  printf("  shared frees (ref still > 0): %d\n", (int)cowinfo.shared_frees);
++  printf("  lazy allocations            : %d\n", (int)cowinfo.lazy_allocs);
++  printf("  allocation failures         : %d\n", (int)cowinfo.alloc_fail);
++  printf("======================\n");
++}
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..11f181b 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -684,4 +684,5 @@ procdump(void)
+     printf("%d %s %s", p->pid, state, p->name);
+     printf("\n");
+   }
++  cowstats_print();  // Ctrl-P: print COW runtime statistics
+ }
+diff --git a/kernel/riscv.h b/kernel/riscv.h
+index ef3372c..e0df5f5 100644
+--- a/kernel/riscv.h
++++ b/kernel/riscv.h
+@@ -202,7 +202,7 @@ r_menvcfg()
+ static inline void 
+ w_menvcfg(uint64 x)
+ {
+-  // asm volatile("csrw menvcfg, %0" : : "r" (x));
++  //asm volatile("csrw menvcfg, %0" : : "r" (x));
+   asm volatile("csrw 0x30a, %0" : : "r" (x));
+ }
+ 
+@@ -312,6 +312,14 @@ r_sp()
+   return x;
+ }
+ 
++static inline uint64
++r_fp()
++{
++  uint64 x;
++  asm volatile("mv %0, s0" : "=r" (x) );
++  return x;
++}
++
+ // read and write tp, the thread pointer, which xv6 uses to hold
+ // this core's hartid (core number), the index into cpus[].
+ static inline uint64
+@@ -341,7 +349,16 @@ static inline void
+ sfence_vma()
+ {
+   // the zero, zero means flush all TLB entries.
+-  asm volatile("sfence.vma zero, zero");
++  // "memory" clobber: 防止编译器把前面的 PTE 写入重排到刷新之后。
++  asm volatile("sfence.vma zero, zero" : : : "memory");
++}
++
++// flush only the TLB entry for the page containing va.
++// used after a COW fault replaces a single PTE.
++static inline void
++sfence_vma_va(uint64 va)
++{
++  asm volatile("sfence.vma %0, zero" : : "r" (va) : "memory");
+ }
+ 
+ typedef uint64 pte_t;
+@@ -352,6 +369,12 @@ typedef uint64 *pagetable_t; // 512 PTEs
+ #define PGSIZE 4096 // bytes per page
+ #define PGSHIFT 12  // bits of offset within a page
+ 
++#ifdef LAB_PGTBL
++#define SUPERPGSIZE (2 * (1 << 20)) // bytes per page
++#define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
++#define SUPERPGROUNDDOWN(sz) (SUPERPGROUNDUP(sz)-SUPERPGSIZE)
++#endif
++
+ #define PGROUNDUP(sz)  (((sz)+PGSIZE-1) & ~(PGSIZE-1))
+ #define PGROUNDDOWN(a) (((a)) & ~(PGSIZE-1))
+ 
+@@ -360,6 +383,14 @@ typedef uint64 *pagetable_t; // 512 PTEs
+ #define PTE_W (1L << 2)
+ #define PTE_X (1L << 3)
+ #define PTE_U (1L << 4) // user can access
++#define PTE_A (1L << 6) // accessed
++#define PTE_COW (1L << 8)
++
++
++
++#if defined(LAB_MMAP) || defined(LAB_PGTBL) || defined(LAB_COW)
++#define PTE_LEAF(pte) (((pte) & PTE_R) | ((pte) & PTE_W) | ((pte) & PTE_X))
++#endif
+ 
+ // shift a physical address to the right place for a PTE.
+ #define PA2PTE(pa) ((((uint64)pa) >> 12) << 10)
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..a2a48b4 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -44,14 +44,17 @@ usertrap(void)
+ 
+   // send interrupts and exceptions to kerneltrap(),
+   // since we're now in the kernel.
+-  w_stvec((uint64)kernelvec);  //DOC: kernelvec
++  w_stvec((uint64)kernelvec);
+ 
+   struct proc *p = myproc();
+-  
++  // 只读一次 scause：后面开启中断后寄存器可能被新的中断改写，
++  // 缓存下来也避免重复 CSR 读取。
++  uint64 scause = r_scause();
++
+   // save user program counter.
+   p->trapframe->epc = r_sepc();
+-  
+-  if(r_scause() == 8){
++
++  if(scause == 8){
+     // system call
+ 
+     if(killed(p))
+@@ -68,11 +71,11 @@ usertrap(void)
+     syscall();
+   } else if((which_dev = devintr()) != 0){
+     // ok
+-  } else if((r_scause() == 15 || r_scause() == 13) &&
+-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
+-    // page fault on lazily-allocated page
++  } else if((scause == 15 || scause == 13) &&
++            vmfault(p->pagetable, r_stval(), (scause == 13)? 1 : 0) != 0) {
++    // 读/写缺页交给 vmfault：COW 写时复制 + lazy 按需分配
+   } else {
+-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
++    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", scause, p->pid);
+     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+     setkilled(p);
+   }
+diff --git a/kernel/vm.c b/kernel/vm.c
+index 28f4248..8ec6298 100644
+--- a/kernel/vm.c
++++ b/kernel/vm.c
+@@ -299,26 +299,40 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+   pte_t *pte;
+   uint64 pa, i;
+   uint flags;
+-  char *mem;
+ 
+   for(i = 0; i < sz; i += PGSIZE){
+     if((pte = walk(old, i, 0)) == 0)
+-      continue;   // page table entry hasn't been allocated
++      continue;   // lazy：该页从未分配（sbrk 只增 sz，没建映射）
+     if((*pte & PTE_V) == 0)
+-      continue;   // physical page hasn't been allocated
++      continue;   // lazy：该页已被 sbrk 负值解除映射
+     pa = PTE2PA(*pte);
+     flags = PTE_FLAGS(*pte);
+-    if((mem = kalloc()) == 0)
+-      goto err;
+-    memmove(mem, (char*)pa, PGSIZE);
+-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+-      kfree(mem);
+-      goto err;
++
++    // 只对"用户可写页"做 COW。栈的 guard page 是 U=0、W=1：
++    // 用户本来就无法访问它；若也标成 COW，会无谓地改写父进程 PTE，
++    // 并迫使 vmfault 依赖 PTE_U 才能避免把它当成可私有化的页。
++    if((flags & (PTE_W | PTE_U)) == (PTE_W | PTE_U)){
++      flags = (flags | PTE_COW) & ~PTE_W;
++      *pte = PA2PTE(pa) | flags;   // 同步修改父进程的 PTE
++      __sync_fetch_and_add(&cowinfo.pages_cow_marked, 1);
+     }
++
++    // 子进程直接映射父进程的物理页（不 kalloc、不 memmove）
++    if(mappages(new, i, PGSIZE, pa, flags) != 0)
++      goto err;
++
++    // 物理页多一个共享者（只读页也要计数！）
++    kref_inc((void*)pa);
++    __sync_fetch_and_add(&cowinfo.pages_shared, 1);
+   }
++
++  // 父进程的 PTE 刚被改成只读。fork 返回用户态时 trampoline 会刷 TLB，
++  // 这里再显式刷一次，使正确性不依赖调用路径的后续顺序。
++  sfence_vma();
+   return 0;
+ 
+  err:
++  // 回滚：已建立映射的页通过 uvmunmap 统一递减引用计数并释放。
+   uvmunmap(new, 0, i / PGSIZE, 1);
+   return -1;
+ }
+@@ -349,19 +363,35 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
+     va0 = PGROUNDDOWN(dstva);
+     if(va0 >= MAXVA)
+       return -1;
+-  
+-    pa0 = walkaddr(pagetable, va0);
+-    if(pa0 == 0) {
+-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
++
++    // 只遍历一次页表：拿到 PTE 后直接用 PTE2PA 得到物理地址，
++    // 不再额外调用 walkaddr() 做第二次 walk。
++    pte = walk(pagetable, va0, 0);
++    if(pte == 0 || (*pte & PTE_V) == 0)
++      return -1;
++
++    // 内核直接 memmove 写物理内存不会触发 MMU 缺页，必须先自己做权限检查。
++    // 非用户页（如 guard page）一律拒绝。
++    if((*pte & PTE_U) == 0)
++      return -1;
++
++    // COW 共享页：手动完成一次私有化。vmfault 会替换 PTE，
++    // 所以返回后必须重新 walk 取新的 PTE。
++    if((*pte & PTE_COW) != 0){
++      __sync_fetch_and_add(&cowinfo.copyout_priv, 1);
++      if(vmfault(pagetable, va0, 0) == 0)
++        return -1;
++      pte = walk(pagetable, va0, 0);
++      if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+         return -1;
+-      }
+     }
+ 
+-    pte = walk(pagetable, va0, 0);
+-    // forbid copyout over read-only user text pages.
++    // 关键：目标页不可写（如只读代码页，COW=0、W=0）就返回 -1，
++    // 否则会把数据直接写进代码段，造成非法指令。
+     if((*pte & PTE_W) == 0)
+       return -1;
+-      
++
++    pa0 = PTE2PA(*pte);
+     n = PGSIZE - (dstva - va0);
+     if(n > len)
+       n = len;
+@@ -415,8 +445,11 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
+   while(got_null == 0 && max > 0){
+     va0 = PGROUNDDOWN(srcva);
+     pa0 = walkaddr(pagetable, va0);
+-    if(pa0 == 0)
+-      return -1;
++    if(pa0 == 0){
++      // 与 copyin 保持一致：未映射页尝试按需分配（读用户内存）
++      if((pa0 = vmfault(pagetable, va0, 1)) == 0)
++        return -1;
++    }
+     n = PGSIZE - (srcva - va0);
+     if(n > max)
+       n = max;
+@@ -445,30 +478,75 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
+   }
+ }
+ 
+-// allocate and map user memory if process is referencing a page
+-// that was lazily allocated in sys_sbrk().
+-// returns 0 if va is invalid or already mapped, or if
+-// out of physical memory, and physical address if successful.
+ uint64
+ vmfault(pagetable_t pagetable, uint64 va, int read)
+ {
+   uint64 mem;
++  uint64 oldpa;
++  uint flags;
++  char *new;
+   struct proc *p = myproc();
++  pte_t *pte;
+ 
+   if (va >= p->sz)
+     return 0;
+   va = PGROUNDDOWN(va);
+-  if(ismapped(pagetable, va)) {
++
++  // COW: 已映射且带 COW 标记的页
++  pte = walk(pagetable, va, 0);
++  if (pte != 0 && (*pte & PTE_V) && (*pte & PTE_U) && (*pte & PTE_COW)) {
++    if (read) {
++      // 读缺页：共享页可以直接读，返回物理地址即可
++      return PTE2PA(*pte);
++    }
++    // 写缺页：私有化——分配新页、拷贝旧数据、恢复可写、清 COW
++    __sync_fetch_and_add(&cowinfo.cow_write_faults, 1);
++    oldpa = PTE2PA(*pte);
++    flags = PTE_FLAGS(*pte);
++    new = kalloc();
++    if (new == 0){
++      __sync_fetch_and_add(&cowinfo.alloc_fail, 1);
++      return 0;
++    }
++    memmove(new, (char*)oldpa, PGSIZE);
++    flags = (flags | PTE_W) & ~PTE_COW;
++    *pte = PA2PTE((uint64)new) | flags;
++    // 只失效当前虚拟页的 TLB 项：页表根没有变，不需要整表刷新。
++    // copyout() 走"内核直接写物理页"的路径，依赖这一行让后续用户访问
++    // 看到新映射；普通缺页返回用户态时 trampoline 还会再刷一次。
++    sfence_vma_va(va);
++    kref_dec((void*)oldpa);
++    __sync_fetch_and_add(&cowinfo.pages_copied, 1);
++    return (uint64)new;
++  }
++
++  // 已经映射但不是合法的 COW 页：非法访问（如写只读代码段），
++  // 交给 usertrap() 终止进程。直接复用上面的 PTE，省掉一次 walk。
++  if(pte != 0 && (*pte & PTE_V)) {
+     return 0;
+   }
++
++  // lazy allocation: 未映射的页
++  // 栈下界以下（guard page 保护页）不能分配，访问即杀死进程
++  if(va < PGROUNDUP(p->trapframe->sp))
++    return 0;
+   mem = (uint64) kalloc();
+-  if(mem == 0)
++  if(mem == 0){
++    __sync_fetch_and_add(&cowinfo.alloc_fail, 1);
+     return 0;
++  }
+   memset((void *) mem, 0, PGSIZE);
+-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
++  // 注意：使用传入的 pagetable，而不是 p->pagetable，
++  // 保证函数对自己的参数自洽。
++  if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+     kfree((void *)mem);
++    __sync_fetch_and_add(&cowinfo.alloc_fail, 1);
+     return 0;
+   }
++  // 新映射写入页表后失效该 VA 的 TLB 项，保证调用者（copyin 等）
++  // 不依赖“稍后一定会返回用户态触发 trampoline 刷新”。
++  sfence_vma_va(va);
++  __sync_fetch_and_add(&cowinfo.lazy_allocs, 1);
+   return mem;
+ }
+ 

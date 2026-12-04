@@ -1,0 +1,31 @@
+# ===== 环境变量与本地配置 =====
+.env
+.env.*
+
+# ===== IDE =====
+.vscode/
+.idea/
+*.swp
+
+# ===== msys2 / QEMU 工具链（可重装，体积大）=====
+exp7/_work/
+exp9/tools/
+msys64/
+
+# ===== xv6 构建产物 =====
+*.o
+*.d
+*.asm
+*.sym
+*.map
+*.img
+*.tar.gz
+*.zip
+
+# ===== 系统 =====
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ===== 保留 xv6 基础源码压缩包（用于复现实验）=====
+!exp6/05-完整xv6源码/xv6-labs-2025.tar.gz
