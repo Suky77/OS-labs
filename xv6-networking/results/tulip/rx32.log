@@ -1,0 +1,24 @@
+mv -f fs.img fs.img.bk
+mkfs/mkfs fs.img README  user/_cat user/_echo user/_forktest user/_grep user/_init user/_kill user/_ln user/_ls user/_mkdir user/_rm user/_sh user/_stressfs user/_usertests user/_grind user/_wc user/_zombie user/_logstress user/_forphan user/_dorphan user/_sync  user/_nettest
+nmeta 47 (boot, super, log blocks 31, inode blocks 13, bitmap blocks 1) blocks 1953 total 2000
+balloc: first 1043 blocks have been allocated
+balloc: write bitmap block at sector 46
+qemu-system-riscv64 -machine virt -bios none -kernel kernel/kernel -m 128M -smp 3 -nographic -global virtio-mmio.force-legacy=false -drive file=fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -netdev user,id=net0,hostfwd=udp::26999-:2000,hostfwd=udp::31999-:2001 -object filter-dump,id=net0,netdev=net0,file=packets.pcap -device tulip,netdev=net0,bus=pcie.0
+
+xv6 kernel is booting
+
+hart 1 starting
+hart 2 starting
+init: starting sh
+$ [host] python3 nettest.py rx32
+arp_rx: received an ARP packet
+ip_rx: received an IP packet
+.echo ready
+ready
+$ ...............................echo nettest-done
+nettest-done
+$ QEMU: Terminated
+
+=== host output ===
+txone: sending 32 packets
+
