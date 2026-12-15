@@ -8,9 +8,11 @@
 *.swp
 
 # ===== msys2 / QEMU 工具链（可重装，体积大）=====
-exp7/_work/
-exp9/tools/
+xv6-filesystem/tools/msys64/
 msys64/
+
+# ===== xv6 测试日志 =====
+xv6-filesystem/tools/qemu_*.log
 
 # ===== xv6 构建产物 =====
 *.o
@@ -26,6 +28,8 @@ msys64/
 Thumbs.db
 desktop.ini
 .DS_Store
+__pycache__/
+*.pyc
 
 # ===== 保留 xv6 基础源码压缩包（用于复现实验）=====
-!exp6/05-完整xv6源码/xv6-labs-2025.tar.gz
+!xv6-cow/code/xv6-labs-2025.tar.gz

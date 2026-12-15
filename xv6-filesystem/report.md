@@ -1,4 +1,4 @@
-# xv6 文件系统实验终版说明
+# xv6 文件系统实验
 
 **摘要**：本实验以 xv6-riscv 为对象，分析了文件系统的磁盘布局、inode 与目录组织、路径查找及文件读写流程；完成了大文件支持与符号链接两项扩展，并在初版基础上做了目录写权限、`ls` 显示、自研边界测试与构建环境等改良。最终代码在干净镜像上通过 `symlinkedge`、`symlinktest`、`bigfile`、`usertests -q`（ALL TESTS PASSED）验证。
 
@@ -17,12 +17,12 @@
 
 ## 二、实验环境
 
-| 项目 | 内容 |
-|---|---|
-| 源码 | xv6-riscv，`D:\VSCode\OS\exp9\xv6-lab9-v1` |
-| 宿主机 | Windows 11，无管理员权限 |
-| 编译环境 | 便携 MSYS2（`tools/msys64`），GCC 14.2，QEMU 11.1.3 |
-| 构建方式 | `riscv32-unknown-elf-gcc -march=rv64gc -mabi=lp64`；`ld -m elf64lriscv` |
+| 项目   | 内容                                                                        |
+| ---- | ------------------------------------------------------------------------- |
+| 源码   | xv6-riscv，`xv6-lab9-v1/`                                                  |
+| 宿主机  | Windows 11，无管理员权限                                                         |
+| 编译环境 | 便携 MSYS2（`tools/msys64`），GCC 14.2，QEMU 11.1.3                             |
+| 构建方式 | `riscv32-unknown-elf-gcc -march=rv64gc -mabi=lp64`；`ld -m elf64lriscv`    |
 | 构建结果 | `kernel/kernel` 为 `elf64-littleriscv`；`fs.img` 100 MB；`-Wall -Werror` 零警告 |
 
 本机无法启用 WSL（组件启用需要管理员权限并重启），因此采用免安装 MSYS2。RISC-V GCC 后端与 binutils 同时支持 ELF32/ELF64；xv6 全程 `-nostdlib`，不需要 newlib 的 RV64 多库，故以 `-mabi=lp64` 生成 RV64 代码。`objdump -f` 确认产物为 `elf64-littleriscv`，全部测试通过。
@@ -31,7 +31,7 @@
 
 ```powershell
 $env:MSYSTEM='UCRT64'
-tools\msys64\usr\bin\bash.exe -lc '/d/VSCode/OS/exp9/tools/build.sh'
+tools\msys64\usr\bin\bash.exe -lc 'bash tools/build.sh'
 python tools\run_xv6.py
 ```
 
@@ -45,14 +45,14 @@ python tools\run_xv6.py
 
 xv6 磁盘分为六个区域。以本次 `FSSIZE=100000` 的镜像为例：
 
-| 区域 | 块号 | 块数 | 说明 |
-|---|---:|---:|---|
-| boot | 0 | 1 | 引导块，文件系统不使用 |
-| superblock | 1 | 1 | `magic`、`size`、`nblocks`、`ninodes`、`nlog`、`logstart`、`inodestart`、`bmapstart` |
-| log | 2–32 | 31 | 1 个日志头 + `LOGBLOCKS=30` 个数据块 |
-| inode blocks | 33–45 | 13 | 磁盘 inode 数组 |
-| free bitmap | 46–58 | 13 | 每个数据块 1 bit |
-| data blocks | 59–99999 | 99941 | 文件与目录内容 |
+| 区域           | 块号       | 块数    | 说明                                                                            |
+| ------------ | --------:| -----:| ----------------------------------------------------------------------------- |
+| boot         | 0        | 1     | 引导块，文件系统不使用                                                                   |
+| superblock   | 1        | 1     | `magic`、`size`、`nblocks`、`ninodes`、`nlog`、`logstart`、`inodestart`、`bmapstart` |
+| log          | 2–32     | 31    | 1 个日志头 + `LOGBLOCKS=30` 个数据块                                                  |
+| inode blocks | 33–45    | 13    | 磁盘 inode 数组                                                                   |
+| free bitmap  | 46–58    | 13    | 每个数据块 1 bit                                                                   |
+| data blocks  | 59–99999 | 99941 | 文件与目录内容                                                                       |
 
 `superblock` 定义在 `kernel/fs.h:13`。`mkfs` 根据 `FSSIZE` 计算并打印：`nmeta 59`（boot+super 2、log 31、inode 13、bitmap 13），数据区 99941 块，总计 100000 块，即 100,000 × 1024 B ≈ 97.7 MiB。
 
@@ -723,12 +723,12 @@ make -j4 TOOLPREFIX=riscv32-unknown-elf- \
 
 #### 结果
 
-| 测试 | 结果 | 耗时 |
-|---|---|---|
-| `symlinkedge` | ok | 0.3 s |
-| `symlinktest` | ok | 0.3 s |
-| `ls /` 软链显示 | `llink 4 33 5` | 0.3 s |
-| `bigfile` | `bigfile done; ok` | 587.8 s |
+| 测试             | 结果                            | 耗时      |
+| -------------- | ----------------------------- | ------- |
+| `symlinkedge`  | ok                            | 0.3 s   |
+| `symlinktest`  | ok                            | 0.3 s   |
+| `ls /` 软链显示    | `llink 4 33 5`                | 0.3 s   |
+| `bigfile`      | `bigfile done; ok`            | 587.8 s |
 | `usertests -q` | **ALL TESTS PASSED**（69 项 OK） | 629.6 s |
 
 #### 分析
@@ -760,51 +760,27 @@ make -j4 TOOLPREFIX=riscv32-unknown-elf- \
 
 新增注释集中在读者最容易误解的地方（二级下标、空槽 `bread(0)`、拒写软链、`O_NOFOLLOW` 目录判据），没有对显然的循环或赋值加冗余注释，符合 xv6 现有风格。
 
-### 5.4 截图与图表核验
-
-#### 核验方法
-
-1. 将 `截图/` 目录中的文件与 `截图/截图说明.txt` 逐项比对；
-2. 逐张打开关键结果、参数与代码截图（7、8、9、13、14、15、16、17.1、18.1、21、22、23.1、23.2）；
-3. 检查文档中的布局图、测试表、问题表是否自洽。
-
-#### 结果
-
-- **完整性**：应有 29 个文件（1–23，含 6.1/6.2、12.1/12.2、17.1/17.2、18.1/18.2、20.1/20.2、23.1/23.2），实际 29 个，无缺失、无多余。
-- **关键截图核验**：
-  - `13.png`：显示 `test symlinks: ok` 与 `test concurrent symlinks: ok`；
-  - `22.png`：显示 `bigfile done; ok`；
-  - `23.1.png`：显示 `$ usertests -q` 输入；`23.2.png`：显示 `ALL TESTS PASSED`；
-  - `21.png`：显示 `LOGBLOCKS (MAXOPBLOCKS * 3)`、`NBUF (MAXOPBLOCKS * 3)`、`FSSIZE 100000`，证实交接文档中 `LOGSIZE 100` 的说法错误；
-  - `14.png`：显示 `NDIRECT 11`、`NDINDIRECT`、`MAXFILE` 组合。
-- **图表**：终版文档的磁盘布局改用 Markdown 表格，避免中文字符宽度导致 ASCII 框图错位；测试表与问题表列数一致。
-
-#### 发现与处理
-
-- 截图 7–9、17–18 展示的是**初版**代码；改良版新增的注释与解析后目录检查（`kernel/sysfile.c:405`）未出现在旧截图中。终版文档已在正文给出最终代码片段与行号，源码为准，不影响结论。
-- `concurrentsymlink()` 仍是占位实现，截图中的 `test concurrent symlinks: ok` 只代表该函数被调用，不代表真实并发验证。
-
 ---
 
 ## 六、问题与解决清单
 
-| # | 问题现象 | 原因 | 解决 | 验证 |
-|---|---|---|---|---|
-| 1 | 交接文档写 `LOGSIZE 100`，与实际不符 | 文档沿用旧宏名，实际为 `LOGBLOCKS/NBUF` | 改为 `MAXOPBLOCKS*3 = 30`，说明 `nlog = 31` | 截图 21 与 `kernel/param.h` 一致 |
-| 2 | 文档称 `sys_write` 拦截放在 `begin_op/end_op` 之间 | 描述位置错误；放事务中间直接 return 会漏 `end_op` | 明确放在 `filewrite()` 之前、事务之外 | 代码审阅；日志未死锁 |
-| 3 | `ls /` 报 `cannot stat //sedir` | `omode != O_RDONLY` 把 `O_RDONLY\|O_NOFOLLOW` 误判为可写 | 两处目录检查改为 `omode & (O_WRONLY\|O_RDWR)` | `ls /` 正常 |
-| 4 | 软链指向目录时 `O_WRONLY` 可能被打开 | 目录检查只在解析前执行 | 解析循环后再次检查 | symlinkedge 第 2 项通过 |
-| 5 | `ls` 看不到软链类型 | `stat()` 跟随软链；无 `T_SYMLINK` 分支 | 目录项用 `open(O_RDONLY\|O_NOFOLLOW)+fstat`，新增分支 | `llink 4 33 5` |
-| 6 | 已存在 `/testsymlink` 时 `symlinktest` 报 `mkdir failed` | 中断测试后 `fs.img` 脏 | 测试前 `make clean`/`rebuild_fs.sh` | 干净镜像下通过 |
-| 7 | 误以为测试死锁 | `bigfile`/`writebig` 逐块写，每块一次日志事务 | 自动驱动按标记判定；耐心等待并记录耗时 | 587.8 s / 629.6 s 正常通过 |
-| 8 | 无法使用 WSL | 非管理员，WSL 需提权并重启 | 便携 MSYS2 + QEMU，RV32 工具链以 `-mabi=lp64` 生成 RV64 | `elf64-littleriscv`，全部测试通过 |
-| 9 | `make qemu` 无法直接运行 | 版本检查依赖 `bc`，Windows 控制台交互不便 | 直接启动 QEMU，由 Python 驱动 | 自动化测试完整执行 |
-| 10 | 官方“并发测试”显示 ok | `concurrentsymlink()` 只是空实现 | 如实说明，不声称验证并发 | 代码审阅 |
-| 11 | 对软链 `write` 返回 -1 | 软链内容用作目标路径，写入会破坏解析；官方测试会写 `XXXX` | 保留 `sys_write` 拦截 | `b` 未变；`c -> a -> b` 通过 |
-| 12 | 中间路径分量为软链时打开失败 | `namex` 要求中间 inode 为 `T_DIR` | 实验范围外，记录为限制 | 文档说明 |
-| 13 | `open(软链, O_CREATE)` 失败、悬空链不创建目标 | `create()` 不复用 `T_SYMLINK` | 与 Linux 不同，记录为限制 | 文档说明 |
-| 14 | 磁盘满时可能残留空软链目录项 | `create` 已建目录项，`writei` 失败未回滚 | 记录为错误路径限制 | 文档说明 |
-| 15 | 日志出现 `unexpected scause 0xf` | `lazy_copy`/`partial_write` 故意触发页错误 | 预期行为 | 最终 `ALL TESTS PASSED` |
+| #   | 问题现象                                                | 原因                                                 | 解决                                             | 验证                          |
+| --- | --------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------- | --------------------------- |
+| 1   | 交接文档写 `LOGSIZE 100`，与实际不符                           | 文档沿用旧宏名，实际为 `LOGBLOCKS/NBUF`                       | 改为 `MAXOPBLOCKS*3 = 30`，说明 `nlog = 31`         | 截图 21 与 `kernel/param.h` 一致 |
+| 2   | 文档称 `sys_write` 拦截放在 `begin_op/end_op` 之间           | 描述位置错误；放事务中间直接 return 会漏 `end_op`                  | 明确放在 `filewrite()` 之前、事务之外                     | 代码审阅；日志未死锁                  |
+| 3   | `ls /` 报 `cannot stat //sedir`                      | `omode != O_RDONLY` 把 `O_RDONLY\|O_NOFOLLOW` 误判为可写 | 两处目录检查改为 `omode & (O_WRONLY\|O_RDWR)`          | `ls /` 正常                   |
+| 4   | 软链指向目录时 `O_WRONLY` 可能被打开                            | 目录检查只在解析前执行                                        | 解析循环后再次检查                                      | symlinkedge 第 2 项通过         |
+| 5   | `ls` 看不到软链类型                                        | `stat()` 跟随软链；无 `T_SYMLINK` 分支                     | 目录项用 `open(O_RDONLY\|O_NOFOLLOW)+fstat`，新增分支   | `llink 4 33 5`              |
+| 6   | 已存在 `/testsymlink` 时 `symlinktest` 报 `mkdir failed` | 中断测试后 `fs.img` 脏                                   | 测试前 `make clean`/`rebuild_fs.sh`               | 干净镜像下通过                     |
+| 7   | 误以为测试死锁                                             | `bigfile`/`writebig` 逐块写，每块一次日志事务                  | 自动驱动按标记判定；耐心等待并记录耗时                            | 587.8 s / 629.6 s 正常通过      |
+| 8   | 无法使用 WSL                                            | 非管理员，WSL 需提权并重启                                    | 便携 MSYS2 + QEMU，RV32 工具链以 `-mabi=lp64` 生成 RV64 | `elf64-littleriscv`，全部测试通过  |
+| 9   | `make qemu` 无法直接运行                                  | 版本检查依赖 `bc`，Windows 控制台交互不便                        | 直接启动 QEMU，由 Python 驱动                          | 自动化测试完整执行                   |
+| 10  | 官方“并发测试”显示 ok                                       | `concurrentsymlink()` 只是空实现                        | 如实说明，不声称验证并发                                   | 代码审阅                        |
+| 11  | 对软链 `write` 返回 -1                                   | 软链内容用作目标路径，写入会破坏解析；官方测试会写 `XXXX`                   | 保留 `sys_write` 拦截                              | `b` 未变；`c -> a -> b` 通过     |
+| 12  | 中间路径分量为软链时打开失败                                      | `namex` 要求中间 inode 为 `T_DIR`                       | 实验范围外，记录为限制                                    | 文档说明                        |
+| 13  | `open(软链, O_CREATE)` 失败、悬空链不创建目标                    | `create()` 不复用 `T_SYMLINK`                         | 与 Linux 不同，记录为限制                               | 文档说明                        |
+| 14  | 磁盘满时可能残留空软链目录项                                      | `create` 已建目录项，`writei` 失败未回滚                      | 记录为错误路径限制                                      | 文档说明                        |
+| 15  | 日志出现 `unexpected scause 0xf`                        | `lazy_copy`/`partial_write` 故意触发页错误                | 预期行为                                           | 最终 `ALL TESTS PASSED`       |
 
 ---
 
@@ -823,24 +799,24 @@ make -j4 TOOLPREFIX=riscv32-unknown-elf- \
 
 ## 附录 A：改动文件清单
 
-| 类别 | 文件 |
-|---|---|
-| 系统调用注册 | `Makefile`、`kernel/syscall.h`、`kernel/syscall.c`、`user/usys.pl`、`user/user.h`、`user/ln.c` |
-| 宏与结构体 | `kernel/stat.h`、`kernel/fcntl.h`、`kernel/fs.h`、`kernel/file.h`、`kernel/param.h` |
-| 核心逻辑 | `kernel/sysfile.c`（`sys_symlink`、`sys_open`、`sys_write`、目录写检查）、`kernel/fs.c`（`bmap`、`itrunc`） |
-| 用户态命令 | `user/ls.c`（软链显示） |
-| 测试 | `user/symlinktest.c`、`user/bigfile.c`、`user/symlinkedge.c`、`Makefile` 的 `UPROGS` |
-| 文档/环境 | `终版说明.md`、`交接文档.md`、`tools/build.sh`、`tools/rebuild_fs.sh`、`tools/run_xv6.py` |
+| 类别     | 文件                                                                                            |
+| ------ | --------------------------------------------------------------------------------------------- |
+| 系统调用注册 | `Makefile`、`kernel/syscall.h`、`kernel/syscall.c`、`user/usys.pl`、`user/user.h`、`user/ln.c`     |
+| 宏与结构体  | `kernel/stat.h`、`kernel/fcntl.h`、`kernel/fs.h`、`kernel/file.h`、`kernel/param.h`               |
+| 核心逻辑   | `kernel/sysfile.c`（`sys_symlink`、`sys_open`、`sys_write`、目录写检查）、`kernel/fs.c`（`bmap`、`itrunc`） |
+| 用户态命令  | `user/ls.c`（软链显示）                                                                             |
+| 测试     | `user/symlinktest.c`、`user/bigfile.c`、`user/symlinkedge.c`、`Makefile` 的 `UPROGS`              |
+| 文档/环境  | `report.md`、`tools/build.sh`、`tools/rebuild_fs.sh`、`tools/run_xv6.py`                         |
 
 ## 附录 B：复现命令
 
 ```powershell
 # 完整构建（MSYS2 UCRT64）
 $env:MSYSTEM='UCRT64'
-tools\msys64\usr\bin\bash.exe -lc '/d/VSCode/OS/exp9/tools/build.sh'
+tools\msys64\usr\bin\bash.exe -lc 'bash tools/build.sh'
 
 # 仅重建文件系统镜像
-tools\msys64\usr\bin\bash.exe -lc '/d/VSCode/OS/exp9/tools/rebuild_fs.sh'
+tools\msys64\usr\bin\bash.exe -lc 'bash tools/rebuild_fs.sh'
 
 # 快速回归（symlinkedge / symlinktest / ls）
 python tools\run_xv6.py quick
@@ -855,50 +831,18 @@ python tools\run_xv6.py
 
 ## 附录 C：关键代码位置
 
-| 内容 | 位置 |
-|---|---|
-| superblock / 索引宏 / dinode / IPB | `kernel/fs.h:13`、`kernel/fs.h:26`、`kernel/fs.h:33`、`kernel/fs.h:43` |
-| 位图分配/释放 | `kernel/fs.c:68`、`kernel/fs.c:94` |
-| inode 缓存与锁 | `kernel/fs.c:249`、`kernel/fs.c:295` |
-| 二级索引 | `kernel/fs.c:421` |
-| 级联回收 | `kernel/fs.c:484` |
-| 读写 | `kernel/fs.c:552`、`kernel/fs.c:586` |
-| 目录查找/链接 | `kernel/fs.c:634`、`kernel/fs.c:662` |
-| 路径解析 | `kernel/fs.c:705`、`kernel/fs.c:734` |
-| 日志 | `kernel/log.c:129`、`kernel/log.c:155`、`kernel/log.c:224` |
-| 软链创建 | `kernel/sysfile.c:582` |
-| `open` 解析与目录检查 | `kernel/sysfile.c:340`、`kernel/sysfile.c:366`、`kernel/sysfile.c:376`、`kernel/sysfile.c:405` |
-| 拒写软链 | `kernel/sysfile.c:84`、`kernel/sysfile.c:95` |
-| `ls` 软链显示 | `user/ls.c:46`、`user/ls.c:61` |
-
-## 附录 D：截图与图表索引
-
-截图目录共 29 个文件，与 `截图说明.txt` 一一对应。关键结果与参数图已逐张核验；代码截图反映初版实现，终版差异以本文代码片段与源码为准。
-
-| 编号 | 内容 | 备注 |
-|---|---|---|
-| 1 | `stat.h` 的 `T_SYMLINK` | 初版代码 |
-| 2 | `fcntl.h` 的 `O_NOFOLLOW` | 初版代码 |
-| 3 | `syscall.h` 系统调用号 | 初版代码 |
-| 4 | `usys.pl` 的 `entry("symlink")` | 初版代码 |
-| 5 | `user.h` 的 `symlink` 声明 | 初版代码 |
-| 6.1 / 6.2 | `syscall.c` 声明与映射 | 初版代码 |
-| 7 | `sys_open` 软链解析 | 初版代码；终版另见 4.6/4.8 |
-| 8 | `sys_symlink` 创建 | 初版代码；终版另见 4.5 |
-| 9 | `sys_write` 拒写拦截 | 初版代码；终版另见 4.7 |
-| 10 | `Makefile` UPROGS | 初版 |
-| 11 | `ln.c` 的 `-s` | 初版 |
-| 12.1 / 12.2 | `symlinktest.c` | 初版 |
-| 13 | `symlinktest` 运行结果 | **已核验**：两个 ok |
-| 14 | `fs.h` 索引宏 | **已核验**：NDIRECT 11 等 |
-| 15 | `dinode` 结构 | 初版代码 |
-| 16 | 内存 inode 结构 | 初版代码 |
-| 17.1 / 17.2 | `bmap` 二级索引 | 初版代码；终版另见 4.2 |
-| 18.1 / 18.2 | `itrunc` 级联回收 | 初版代码；终版另见 4.3 |
-| 19 | `Makefile` UPROGS（含测试） | 初版 |
-| 20.1 / 20.2 | `bigfile.c` | 初版 |
-| 21 | `param.h` 参数 | **已核验**：`LOGBLOCKS/NBUF = MAXOPBLOCKS*3` |
-| 22 | `bigfile` 运行结果 | **已核验**：`bigfile done; ok` |
-| 23.1 / 23.2 | `usertests -q` 输入/结果 | **已核验**：`ALL TESTS PASSED` |
-
-图表说明：磁盘布局使用表格而非 ASCII 框图，避免中文字符宽度导致错位；测试结果表、问题清单表与截图索引表均为 Markdown 表格，列数一致。
+| 内容                              | 位置                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| superblock / 索引宏 / dinode / IPB | `kernel/fs.h:13`、`kernel/fs.h:26`、`kernel/fs.h:33`、`kernel/fs.h:43`                         |
+| 位图分配/释放                         | `kernel/fs.c:68`、`kernel/fs.c:94`                                                           |
+| inode 缓存与锁                      | `kernel/fs.c:249`、`kernel/fs.c:295`                                                         |
+| 二级索引                            | `kernel/fs.c:421`                                                                           |
+| 级联回收                            | `kernel/fs.c:484`                                                                           |
+| 读写                              | `kernel/fs.c:552`、`kernel/fs.c:586`                                                         |
+| 目录查找/链接                         | `kernel/fs.c:634`、`kernel/fs.c:662`                                                         |
+| 路径解析                            | `kernel/fs.c:705`、`kernel/fs.c:734`                                                         |
+| 日志                              | `kernel/log.c:129`、`kernel/log.c:155`、`kernel/log.c:224`                                    |
+| 软链创建                            | `kernel/sysfile.c:582`                                                                      |
+| `open` 解析与目录检查                  | `kernel/sysfile.c:340`、`kernel/sysfile.c:366`、`kernel/sysfile.c:376`、`kernel/sysfile.c:405` |
+| 拒写软链                            | `kernel/sysfile.c:84`、`kernel/sysfile.c:95`                                                 |
+| `ls` 软链显示                       | `user/ls.c:46`、`user/ls.c:61`                                                               |

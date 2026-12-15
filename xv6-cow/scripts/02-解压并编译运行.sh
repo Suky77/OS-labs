@@ -3,7 +3,7 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$(cd "$HERE/.." && pwd)"
-TAR="$PKG/05-完整xv6源码/xv6-labs-2025.tar.gz"
+TAR="$PKG/code/xv6-labs-2025.tar.gz"
 DEST="$HOME/xv6-labs-2025"
 
 if [ ! -f "$TAR" ]; then
